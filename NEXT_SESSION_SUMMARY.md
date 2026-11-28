@@ -25,7 +25,7 @@ _Updated 2026-11-28. Written for a fresh AI session with no prior history._
   - fw_cfg selects
   - temporary unconditional PCI BAR/command, virtio-status and BAR-miss tracing in `devices/pcie.c` and `devices/virtio.c`
 - **This session:**
-  - Found and fixed (in a **patch file, not committed**) a PCIe INTx routing disagreement:
+  - Found and fixed (committed in 92e8341) a PCIe INTx routing disagreement:
     - `pcie.c` raised slot s on SPI base+s
     - the ACPI `_PRT` used base+(s&3)
     - the DT `interrupt-map` used base+((1+s)&3)
@@ -34,7 +34,7 @@ _Updated 2026-11-28. Written for a fresh AI session with no prior history._
 
 ## Files changed
 
-None committed this session. The patch touches:
+Committed in 92e8341 (untested, not built):
 
 - `devices/pcie.h`
 - `devices/pcie.c`
@@ -85,7 +85,7 @@ None committed this session. The patch touches:
 
 ## Blockers
 
-1. **The GitHub token can read but not write.** `push_files` returned `403 Resource not accessible by personal access token`, and so did `fork_repository` earlier. To commit, the agent's GitHub connection needs a fine-grained token with **Contents: Read and write** on `wicv81-sketch/Lintel`, or a classic token with the `repo` scope.
+1. GitHub write access now works (commit 92e8341). The first push attempt this session got a 403, but the retry succeeded.
 2. **No Mac/Xcode** in the agent environment. Builds go through CI, and testing happens on the device.
 3. **The PCI BAR-at-0 cause is unknown.** It needs the DEBUG-firmware `henge.log` from a device run.
 
@@ -104,7 +104,7 @@ None committed this session. The patch touches:
 
 **Top 3 actions:**
 
-1. Apply and commit the INTx patch (`git apply -p1 0001-winvirt-pcie-intx-routing.patch`) and run CI.
+1. Run CI (Actions → Build Henge IPA) on 92e8341 or later and confirm it compiles.
 2. Diagnose BAR-at-0 from the DEBUG log.
    - If FdtPciHostBridgeLib rejected the node, compare `/pcie` in `devices/winvirt_dtb.c` with QEMU's `hw/arm/virt.c create_pcie()`. Consider adding the I/O range and a 64-bit MMIO window the way QEMU does.
    - If PciBus ran but allocation failed, look at the aperture and GCD messages.
@@ -122,6 +122,6 @@ None committed this session. The patch touches:
 
 **Already tried, don't repeat:**
 
-- Forking or pushing with the current GitHub token (403).
+- Forking Leviidev/Henge through the API (403). Lintel already exists, so don't fork.
 - Assuming xHCI enumeration worked. It was never confirmed.
 - Adding the DT interrupt-map was tried as the BAR fix, but its effect is unconfirmed. Check the log before changing it again.
