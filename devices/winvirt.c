@@ -50,6 +50,9 @@ int hv_winvirt_create(HvWinvirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->gic = hv_gicv3_create(m, WINVIRT_GIC_DIST, WINVIRT_GIC_REDIST);
     b->uart = hv_pl011_create(m, b->gic, WINVIRT_UART, 32 + WINVIRT_IRQ_UART);
     b->rtc = hv_pl031_create(m, b->gic, WINVIRT_RTC, 32 + WINVIRT_IRQ_RTC);
+    /* Without it EDK2's VirtNorFlashDxe finds no flash, the variable services never install and DXE stops
+       short of BDS -- the phase that connects the PCI root bridge, so no BAR was ever assigned. */
+    b->nvflash = hv_cfi_flash_create(m, WINVIRT_NVFLASH, WINVIRT_NVFLASH_SIZE);
     b->pcie = hv_pcie_create(m, b->gic, WINVIRT_PCIE_ECAM, WINVIRT_PCIE_ECAM_SIZE, WINVIRT_PCIE_MMIO,
                              WINVIRT_PCIE_MMIO_SIZE, 32 + WINVIRT_IRQ_PCIE);
     if (b->pcie) b->pcie->swizzle = 1; /* INTA of slot s on SPI WINVIRT_IRQ_PCIE + (s & 3): the _PRT and DT say so */
@@ -66,7 +69,7 @@ int hv_winvirt_create(HvWinvirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->fwcfg = hv_fwcfg_create(m, WINVIRT_FWCFG, ram_size, b->ncpus);
     if (b->fwcfg && hv_winvirt_install_acpi(b) != 0) return -1;
     if (b->fwcfg) b->ramfb = hv_ramfb_create(m, b->fwcfg);
-    if (!b->fwcfg || !b->gic || !b->uart || !b->rtc || !b->pcie || !b->usb) return -1;
+    if (!b->fwcfg || !b->gic || !b->uart || !b->rtc || !b->nvflash || !b->pcie || !b->usb) return -1;
 
     m->tick = tick;
     m->tick_opaque = b;
@@ -105,6 +108,7 @@ void hv_winvirt_destroy(HvWinvirt *b) {
     free(b->pcie);
     free(b->uart);
     free(b->rtc);
+    hv_cfi_flash_destroy(b->nvflash);
     if (b->flash && b->flash != MAP_FAILED) munmap(b->flash, WINVIRT_FLASH_SIZE);
     if (b->ram && b->ram != MAP_FAILED) munmap(b->ram, b->ram_size);
     memset(b, 0, sizeof *b);

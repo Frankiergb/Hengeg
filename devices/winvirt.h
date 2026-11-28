@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "cfi_flash.h"
 #include "fwcfg.h"
 #include "ramfb.h"
 #include "gicv3.h"
@@ -18,6 +19,8 @@
    vmapple.c and the device headers, not built. */
 #define WINVIRT_FLASH          0x00000000ull /* UEFI firmware (EDK2 AAVMF), mapped as RAM like vmapple's ROM */
 #define WINVIRT_FLASH_SIZE     0x04000000ull /* 64 MB */
+#define WINVIRT_NVFLASH        0x04000000ull /* QEMU virt's second flash bank: EDK2's UEFI variable store (cfi_flash.c) */
+#define WINVIRT_NVFLASH_SIZE   0x04000000ull /* 64 MB */
 #define WINVIRT_GIC_DIST       0x08000000ull
 #define WINVIRT_GIC_REDIST     0x080a0000ull
 #define WINVIRT_UART           0x09000000ull
@@ -43,6 +46,7 @@ typedef struct HvWinvirt {
     HvPl031 *rtc;
     HvPcie *pcie;
     HvFwCfg *fwcfg;
+    HvCfiFlash *nvflash;    /* the variable-store flash bank at WINVIRT_NVFLASH */
     HvRamfb *ramfb;
     HvXhci *usb;   /* TODO: its HID devices are Apple's trackpad; Windows needs a plain keyboard and tablet */
     HvDisk disk;            /* the attached ISO/disk image, if any (hv_disk_open'd by hv_winvirt_create) */

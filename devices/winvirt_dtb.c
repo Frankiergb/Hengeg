@@ -6,7 +6,7 @@
 /* A minimal flattened device tree in QEMU `virt`'s shape. The UEFI firmware (EDK2 ArmVirtQemu) reads it from
    the start of RAM to find memory, CPUs, the GIC, the UART and PCIe, as far as I know. UNTESTED.
    Left out for now: PCIe's I/O range and
-   64-bit window, and the PCIe interrupt-map (the firmware may want it; if it stops early, look here first). */
+   64-bit window. The flash node matters most: EDK2 keeps its UEFI variables in the cfi-flash bank it names. */
 
 typedef struct {
     uint8_t st[8192];
@@ -119,6 +119,15 @@ static size_t build(const HvWinvirt *b, uint8_t *out, size_t cap) {
     prop_flag(&f, "always-on");
     end(&f);
 
+    /* QEMU virt's flash, minus the first bank (the firmware itself, which EDK2 skips anyway). EDK2's
+       FdtNorFlashQemuLib takes the first cfi-flash bank outside the firmware as the variable store. */
+    node_name(nm, sizeof nm, "flash", WINVIRT_NVFLASH);
+    begin(&f, nm);
+    prop_str(&f, "compatible", "cfi-flash");
+    CELLS(&f, "reg", HI(WINVIRT_NVFLASH), LO(WINVIRT_NVFLASH), HI(WINVIRT_NVFLASH_SIZE), LO(WINVIRT_NVFLASH_SIZE));
+    CELLS(&f, "bank-width", 4);
+    end(&f);
+
     node_name(nm, sizeof nm, "fw-cfg", WINVIRT_FWCFG);
     begin(&f, nm);
     prop_str(&f, "compatible", "qemu,fw-cfg-mmio");
@@ -153,9 +162,8 @@ static size_t build(const HvWinvirt *b, uint8_t *out, size_t cap) {
     CELLS(&f, "ranges", 0x02000000, 0, LO(WINVIRT_PCIE_MMIO), 0, LO(WINVIRT_PCIE_MMIO), 0,
           (uint32_t)WINVIRT_PCIE_MMIO_SIZE);
     /* Legacy INTx routing: every device here only ever asserts INTA (one function each), swizzled
-       the same way as the ACPI _PRT in winvirt_acpi.c and pcie.c's swizzle (slot s -> SPI WINVIRT_IRQ_PCIE + (s & 3)).
-       Without this, EDK2's FdtPciHostBridgeLib may not treat the host bridge as fully described and
-       skip resource (BAR) assignment entirely -- worth trying first if PCI enumeration never starts. */
+       the same way as the ACPI _PRT in winvirt_acpi.c and pcie.c's swizzle (slot s -> SPI WINVIRT_IRQ_PCIE + (s & 3)). EDK2 itself never reads it
+       (FdtPciHostBridgeLib only checks reg, bus-range and ranges): it is for the OS. */
     CELLS(&f, "interrupt-map-mask", 0xf800, 0, 0, 0x7);
     {
         uint32_t m[32 * 8];

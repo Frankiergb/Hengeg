@@ -1,3 +1,13 @@
+## 2026-11-28 update: branch `winvirt-uefi-varstore` (likely root cause of "no PCI config writes")
+
+- EDK2's FdtPciHostBridgeLib never reads `interrupt-map`; the DT's reg/bus-range/ranges already pass its checks. So the interrupt-map commits could not have fixed BAR assignment.
+- EDK2 only enumerates PCI in BDS (PlatformBootManager connects the root bridges). No config writes at all = firmware never reached BDS.
+- winvirt had no `cfi-flash` node / second flash bank. ArmVirtQemu's FdtNorFlashQemuLib then returns EFI_NOT_FOUND, VirtNorFlashDxe never installs, the variable services never come up, and DXE stops before BDS.
+- Fix: `devices/cfi_flash.c` (pflash_cfi01-style Intel command set, bank-width 4, 256 KB blocks, in-memory, starts erased) at 0x04000000 (64 MB) + `flash@4000000` DT node. Wired in winvirt.c/h, Makefile.
+- Also: pcie.c logs the first 64 config reads unconditionally; cfi_flash.c logs its first 48 commands ("nvflash:").
+- Next: in henge.log look for "nvflash: command" lines, then "pci 0:..: read" lines, then BAR writes. If nvflash never gets commands, check the DT node. If MMIO reads of the flash fault, the emulator's slow path may not handle the load form EDK2 uses (LDP/SIMD) on MMIO.
+- Later: persist the variable store to a file; NVMe; HID keyboard + tablet.
+
 # NEXT_SESSION_SUMMARY.md — Lintel (Windows 11 ARM64 on iPhone/iPad)
 
 _Updated 2026-11-28. Written for a fresh AI session with no prior history._
