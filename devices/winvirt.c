@@ -52,6 +52,7 @@ int hv_winvirt_create(HvWinvirt *b, HvMachine *m, HvCpu *cpu, int ncpus, uint64_
     b->rtc = hv_pl031_create(m, b->gic, WINVIRT_RTC, 32 + WINVIRT_IRQ_RTC);
     b->pcie = hv_pcie_create(m, b->gic, WINVIRT_PCIE_ECAM, WINVIRT_PCIE_ECAM_SIZE, WINVIRT_PCIE_MMIO,
                              WINVIRT_PCIE_MMIO_SIZE, 32 + WINVIRT_IRQ_PCIE);
+    if (b->pcie) b->pcie->swizzle = 1; /* INTA of slot s on SPI WINVIRT_IRQ_PCIE + (s & 3): the _PRT and DT say so */
     b->usb = hv_xhci_create(m, b->pcie);
     if (disk_path) {
         if (hv_disk_open(&b->disk, disk_path, 0, 1) == 0) {

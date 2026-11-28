@@ -63,7 +63,8 @@ void hv_pci_set_intx(HvPciDev *d, int level) {
     /* Apple's pcie,vmapple1 has no interrupt-map: the kernel takes slot s's INTx
        as interrupt-base + s (QEMU's gpex would swizzle to s % 4; the two agree
        only for slots 0-3). */
-    int line = d->slot;
+    /* The Windows board (swizzle set) routes like gpex instead, matching its ACPI _PRT and DT interrupt-map. */
+    int line = p->swizzle ? (d->slot & 3) : d->slot;
     p->line_count[line] += eff ? 1 : -1;
     update_line(p, line);
 }

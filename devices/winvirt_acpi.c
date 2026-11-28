@@ -107,8 +107,8 @@ static void res_mem32(Buf *r, uint32_t first, uint32_t last) { /* DWordMemory: p
 }
 static void res_end(Buf *r) { b8(r, 0x79), b8(r, 0); }
 
-/* PCI interrupt routing: slot s, pin INTA..INTD. This host's PCIe takes slot s's INTA to SPI WINVIRT_IRQ_PCIE + s
-   (pcie.c), the same as QEMU's swizzle for slots 0-3; only INTA is used (every device is one function). */
+/* PCI interrupt routing: slot s, pin INTA..INTD. This host's PCIe takes slot s's INTA to SPI WINVIRT_IRQ_PCIE + (s & 3)
+   (pcie.c with swizzle set, as QEMU's gpex), the same as the DT interrupt-map; only INTA is used (every device is one function). */
 static void aml_prt(Buf *a) {
     aml_name(a, "_PRT");
     b8(a, 0x12);
