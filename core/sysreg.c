@@ -19,7 +19,7 @@
 #define ID_AA64ISAR0 0x0011100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM */
 #define ID_AA64ISAR1 0x0000001110211011ull /* DPB, PAuth (no-op), JSCVT, FCMA, LRCPC2, PACGA, FRINTTS, SB */
 #define ID_AA64MMFR0 0x0000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules */
-#define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
+#define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN (+ HAFDBS=1 on machines with hafdbs) */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
 #define MIDR         0x611f0220ull         /* Apple; a configuration constant for now */
 #define CTR_EL0      0x9444c004ull         /* 64-byte lines, PIPT I-cache, IDC */
@@ -121,7 +121,7 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
     case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
-    case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
+    case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1 | (cpu->m->hafdbs ? 1 : 0); return 0;
     case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
     case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;

@@ -111,8 +111,16 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
         out->pa = (desc & OA_MASK & ~(size - 1)) | (va & (size - 1));
         out->attr = (cpu->mair_el1 >> (((desc >> 2) & 7) * 8)) & 0xff;
         if (!(desc & (1u << 10))) {
-            out->fsc = HV_FSC_ACCESS(level);
-            return;
+            /* FEAT_HAFDBS (Access flag only): with TCR_EL1.HA the walk sets AF itself, atomically, as hardware does.
+               Windows on Arm relies on this. Without HA, or if the descriptor changed under us, it's an Access fault. */
+            HvRam *r = cpu->m->hafdbs && ((tcr >> 39) & 1) ? ram_of(cpu->m, base + idx * 8) : NULL;
+            uint64_t *p = r ? (uint64_t *)(void *)(r->host + (base + idx * 8 - r->pa)) : NULL;
+            uint64_t want = desc | (1u << 10);
+            if (!p || !__atomic_compare_exchange_n(p, &desc, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                out->fsc = HV_FSC_ACCESS(level);
+                return;
+            }
+            desc = want;
         }
         int ap = (desc >> 6) & 3;
         int uxn = ((desc >> 54) & 1) | uxn_table;
