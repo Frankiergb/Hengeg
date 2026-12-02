@@ -459,6 +459,16 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
             uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             for (uint64_t p = first; p < va + len; p += 1ull << HV_TLB_PAGE_BITS)
                 hv_tlb_flush_va_asid(cpu, p, all_asids ? -1 : (int)(xt >> 48));
+            uint64_t s1 = hv_tlb_block_span(cpu, va), s2 = hv_tlb_block_span(cpu, va + len - 1), span = s1 > s2 ? s1 : s2;
+            if (span) { /* a block at either end: all of the blocks the range touches */
+                uint64_t b0 = va & ~(span - 1), b1 = (va + len + span - 1) & ~(span - 1);
+                if ((va >> 55) & 1) hv_tlb_flush_kernel_range(cpu, b0, b1 - b0);
+                else {
+                    hv_tlb_flush_user_range(cpu, b0, b1 - b0);
+                    hv_tlb_stash_drop(cpu, all_asids ? -1 : (int)(xt >> 48));
+                    hv_ijc_drop_range(cpu, b0, b1 - b0, all_asids ? -1 : (int)(xt >> 48));
+                }
+            }
         }
         return;
     }
@@ -466,6 +476,16 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
+        uint64_t span = hv_tlb_block_span(cpu, va);
+        if (span) { /* the entry was (part of) a block: all of it goes */
+            uint64_t b0 = va & ~(span - 1);
+            if ((va >> 55) & 1) hv_tlb_flush_kernel_range(cpu, b0, span);
+            else {
+                hv_tlb_flush_user_range(cpu, b0, span);
+                hv_tlb_stash_drop(cpu, all_asids ? -1 : (int)(xt >> 48));
+                hv_ijc_drop_range(cpu, b0, span, all_asids ? -1 : (int)(xt >> 48));
+            }
+        }
     } else if (by_asid) {
         hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, (int)(xt >> 48));
@@ -604,6 +624,8 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                    A drop that raced a page walk or cache fill of c's (they are
                    short) is tried again a few times first. */
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
+                if (done && (hv_tlb_block_span(c, va) || (npages > 1 && hv_tlb_block_span(c, va + (npages << HV_TLB_PAGE_BITS) - 1))))
+                    done = 0, why = 2; /* c holds pages of a block there: it drops the whole block itself */
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
                     for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)

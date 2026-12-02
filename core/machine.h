@@ -209,6 +209,9 @@ typedef struct HvPerCpu {
     uint8_t phase;               /* for --stats, what a CPU others wait on is doing: HV_PHASE_* */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
+    /* Regions with TLB entries filled from a block (or Contiguous) descriptor, hashed: 2 MB ones by VA[32:21], 1 GB
+       ones by VA[35:30]. A TLBI by VA drops such an entry's whole block on hardware (hv_tlb_block_span). */
+    uint64_t blk2m[64], blk1g;
 } HvPerCpu;
 
 enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHASE_FLUSH };
