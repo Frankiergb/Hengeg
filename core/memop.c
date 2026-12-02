@@ -462,12 +462,35 @@ static uint64_t atomic_result(int aop, int size, uint64_t old, uint64_t s) {
 static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t pc) {
     int size = op->size;
     uint32_t bytes = 1u << size;
-    if (va & (bytes - 1)) return alignment_fault(cpu, va, 1, pc);
+    /* FEAT_LSE2: a misaligned CAS or atomic that stays inside one 16-byte block is single-copy atomic and takes no
+       alignment fault (Windows does CASAL on such addresses). Done as a 128-bit CAS of the aligned block. */
+    int lse2_mis = (va & (bytes - 1)) && cpu->m->lse2 && (va & 15) + bytes <= 16;
+    if ((va & (bytes - 1)) && !lse2_mis) return alignment_fault(cpu, va, 1, pc);
     void *host;
     uint64_t pa;
     if (rmw_target(cpu, va, bytes, el, pc, &host, &pa)) return 1;
     uint64_t mask = size == 3 ? ~0ull : (1ull << (8 << size)) - 1;
     uint64_t old, s = gpr(cpu, op->rs);
+    if (lse2_mis) {
+        if (!host) goto external; /* device memory: not supported */
+        __uint128_t *blk = (__uint128_t *)((uintptr_t)host & ~(uintptr_t)15);
+        unsigned sh = (unsigned)(va & 15) * 8;
+        __uint128_t m128 = (__uint128_t)mask << sh, cur = __atomic_load_n(blk, __ATOMIC_RELAXED);
+        for (;;) {
+            old = (uint64_t)(cur >> sh) & mask;
+            uint64_t n;
+            if (op->kind == HV_MEM_CAS) {
+                if (old != (s & mask)) break;
+                n = gpr(cpu, op->rt);
+            } else {
+                n = atomic_result(op->atomic_op, size, old, s);
+            }
+            __uint128_t nw = (cur & ~m128) | ((__uint128_t)(n & mask) << sh);
+            if (__atomic_compare_exchange_n(blk, &cur, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+        }
+        set_gpr(cpu, op->kind == HV_MEM_CAS ? op->rs : op->rt, old);
+        return 0;
+    }
     if (op->kind == HV_MEM_CAS) {
         uint64_t desired = gpr(cpu, op->rt) & mask;
         if (host) {
