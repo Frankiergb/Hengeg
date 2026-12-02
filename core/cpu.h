@@ -33,6 +33,8 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #ifndef HV_TLB_PAGE_BITS
 #define HV_TLB_PAGE_BITS 14 /* winarm builds with 12: Windows and EDK2 map 4 KB pages, which a 16 KB TLB entry cannot hold */
 #endif
+/* A TLB page by the low 56 bits (tagged addresses), whatever HV_TLB_PAGE_BITS is. */
+#define HV_PAGE_BITS56 (0x00ffffffffffffffull & ~((1ull << HV_TLB_PAGE_BITS) - 1))
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */

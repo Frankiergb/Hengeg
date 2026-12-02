@@ -107,6 +107,12 @@ void hv_raise_abort(HvCpu *cpu, int insn, uint64_t va, uint32_t fsc, int wnr, in
     uint32_t ec = insn ? (cpu->el ? HV_EC_IABT_SAME : HV_EC_IABT_LOWER)
                        : (cpu->el ? HV_EC_DABT_SAME : HV_EC_DABT_LOWER);
     uint32_t iss = fsc | (uint32_t)(wnr && !insn) << 6 | (uint32_t)s1ptw << 7;
+    if (cpu->m->log && fsc == HV_FSC_ALIGNMENT) {
+        uint32_t word = 0;
+        uint64_t pa;
+        if (!hv_mmu_access(cpu, pc, HV_ACC_EXEC, cpu->el, &pa)) hv_phys_read(cpu->m, pa, &word, 4);
+        fprintf(stderr, "alignment fault: pc %llx insn %08x va %llx el%u\n", (unsigned long long)pc, word, (unsigned long long)va, cpu->el);
+    }
     hv_raise_sync(cpu, ec, iss, va, pc);
 }
 
