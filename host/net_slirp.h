@@ -8,6 +8,12 @@
 void hv_net_set_share_socket(const char *path);
 /* User-mode NAT for the guest's virtio-net (see net_slirp.c). Returns 0 on success. */
 int hv_net_attach(HvMachine *m, HvVirtioNet *n);
+/* The same NAT for another network device: rx gets each frame for the guest (CPU thread, from
+   hv_net_poll) and returns 0 if it has no room yet; the device hands the guest's frames to
+   hv_net_transmit. Returns 0 on success. */
+int hv_net_attach_rx(HvMachine *m, int (*rx)(void *opaque, const uint8_t *frame, uint32_t len), void *opaque);
+/* CPU thread: a frame the guest sent (devices attached with hv_net_attach_rx). */
+void hv_net_transmit(const uint8_t *frame, uint32_t len);
 /* CPUs must be stopped. Joins the network worker before its machine is freed. */
 void hv_net_detach(void);
 /* CPU thread, from the board's tick: hand frames for the guest to the device. */
