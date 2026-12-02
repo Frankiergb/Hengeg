@@ -693,7 +693,9 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         rc = do_vector(cpu, &op, va, el, pc);
         break;
     default: {
-        if (op.align && (va & (op.bytes - 1))) return alignment_fault(cpu, va, op.store, pc);
+        /* FEAT_LSE2: an unaligned load-acquire or store-release within one 16-byte block is allowed. */
+        int lse2_ok = cpu->m->lse2 && op.kind == HV_MEM_ORDERED && (va & 15) + op.bytes <= 16;
+        if (op.align && (va & (op.bytes - 1)) && !lse2_ok) return alignment_fault(cpu, va, op.store, pc);
         int pair = op.kind == HV_MEM_PAIR;
         uint32_t esize = 1u << op.size;
         uint8_t buf[32] = {0};

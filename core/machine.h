@@ -246,6 +246,7 @@ typedef struct HvMachine {
     int gen_checks;
     int trace;           /* print every block entered */
     int pmu_regs;        /* PMEVCNTR/PMEVTYPER/PMCCFILTR (CRn 14, CRm 8..15) as RAZ/WI: Windows' boot loader writes them whether or not a PMU is advertised */
+    int lse2;            /* FEAT_LSE2: LDAR/STLR/LDAPR/STLUR may be unaligned within 16 bytes (winarm: Windows writes KUSER_SHARED_DATA.SystemTime at +0x14 with STLR) */
     int hafdbs;          /* FEAT_HAFDBS, Access flag only (winarm: Windows on Arm needs it); macOS guests keep it off */
     int psci_smc;        /* PSCI over SMC too (EDK2 + Windows on the winarm board: no EL3, so the HVC handler answers) */
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */

@@ -870,6 +870,9 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    /* Misaligned: an access that needs alignment (LDAR/STLR) fails the fast check however the TLB is filled, so a
+       refill would send it straight back here forever. The helper does it (or raises the alignment fault). */
+    if (!(bytes & (bytes - 1)) && (va & (bytes - 1))) return 1;
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);
