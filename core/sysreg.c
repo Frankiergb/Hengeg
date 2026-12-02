@@ -68,6 +68,59 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
 }
 
 /* Returns 0 and sets *v, or -1 if the register does not exist. */
+#define PM_SCALE 100 /* cycle counter ticks per 24 MHz counter tick: a 2.4 GHz CPU */
+static uint64_t pm_cycles(HvCpu *cpu) {
+    return cpu->pmccntr_running ? counter() * PM_SCALE - cpu->pmccntr_off : cpu->pmccntr_frozen;
+}
+static void pm_update_running(HvCpu *cpu) {
+    int run = (cpu->pmcr & 1) && ((cpu->pmcntenset >> 31) & 1);
+    if (run == cpu->pmccntr_running) return;
+    if (run) cpu->pmccntr_off = counter() * PM_SCALE - cpu->pmccntr_frozen;
+    else cpu->pmccntr_frozen = counter() * PM_SCALE - cpu->pmccntr_off;
+    cpu->pmccntr_running = run;
+}
+static void pm_set_cycles(HvCpu *cpu, uint64_t v) {
+    cpu->pmccntr_frozen = v;
+    cpu->pmccntr_off = counter() * PM_SCALE - v;
+}
+/* The PMUv3 registers a boot loader uses to time itself: PMCR, PMCNTENSET/CLR, PMCCNTR, PMCCFILTR and the enables. No event
+   counters (PMCR.N = 0). Returns 1 if reg is one of them. */
+static int pmu_read(HvCpu *cpu, uint32_t reg, uint64_t *v) {
+    switch (reg) {
+    case R(3, 3, 9, 12, 0): *v = 0x41000000ull | (cpu->pmcr & 0x79); return 1;
+    case R(3, 3, 9, 12, 1): case R(3, 3, 9, 12, 2): *v = cpu->pmcntenset; return 1;
+    case R(3, 3, 9, 12, 5): *v = cpu->pmselr; return 1;
+    case R(3, 3, 9, 13, 0): *v = pm_cycles(cpu); return 1;
+    case R(3, 3, 9, 14, 0): *v = cpu->pmuserenr; return 1;
+    case R(3, 0, 9, 14, 1): case R(3, 0, 9, 14, 2): *v = cpu->pmintenset; return 1;
+    case R(3, 3, 14, 15, 7): *v = cpu->pmccfiltr; return 1;
+    default: return 0;
+    }
+}
+static int pmu_write(HvCpu *cpu, uint32_t reg, uint64_t v) {
+    switch (reg) {
+    case R(3, 3, 9, 12, 0):
+        cpu->pmcr = v & 0x79;
+        if (v & 4) pm_set_cycles(cpu, 0); /* C: reset the cycle counter */
+        pm_update_running(cpu);
+        return 1;
+    case R(3, 3, 9, 12, 1): cpu->pmcntenset |= v & 0x80000000ull; pm_update_running(cpu); return 1;
+    case R(3, 3, 9, 12, 2): cpu->pmcntenset &= ~(v & 0x80000000ull); pm_update_running(cpu); return 1;
+    case R(3, 3, 9, 12, 5): cpu->pmselr = v & 0x1f; return 1;
+    case R(3, 3, 9, 13, 0): pm_set_cycles(cpu, v); return 1;
+    case R(3, 3, 9, 14, 0): cpu->pmuserenr = v & 0xf; return 1;
+    case R(3, 0, 9, 14, 1): cpu->pmintenset |= v & 0x80000000ull; return 1;
+    case R(3, 0, 9, 14, 2): cpu->pmintenset &= ~(v & 0x80000000ull); return 1;
+    case R(3, 3, 14, 15, 7): cpu->pmccfiltr = v & 0xfc000000ull; return 1;
+    default: return 0;
+    }
+}
+
+/* PMEVCNTR<n>_EL0 (CRn 14, CRm 8..11), PMEVTYPER<n>_EL0 (CRm 12..14) and PMCCFILTR_EL0 (CRm 15, op2 7). */
+static int is_pmu_ext(uint32_t reg) {
+    return (reg >> 14) == 3 && ((reg >> 11) & 7) == 3 && ((reg >> 7) & 15) == 14 && ((reg >> 3) & 15) >= 8;
+}
+
 static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     uint64_t now = counter();
     HvMachine *m = cpu->m;
@@ -117,7 +170,7 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 5): *v = cpu->mpidr; return 0;
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
     case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
-    case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
+    case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0 | (cpu->m->pmu_regs ? 0x100 : 0); return 0; /* PMUVer 1 with pmu_regs */
     case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
     case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
@@ -151,7 +204,12 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         *v = 0;
         return 0;
     }
+    if (m->pmu_regs && pmu_read(cpu, reg, v)) return 0;
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) {
+        *v = 0;
+        return 0;
+    }
+    if (m->pmu_regs && is_pmu_ext(reg)) {
         *v = 0;
         return 0;
     }
@@ -265,7 +323,9 @@ other:
         return 0;
     }
     /* Debug and PMU registers: ignored. */
+    if (m->pmu_regs && pmu_write(cpu, reg, v)) return 0;
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) return 0;
+    if (m->pmu_regs && is_pmu_ext(reg)) return 0;
     /* Apple implementation-defined registers (op0 3, CRn 15): ignored, see read_reg. */
     if ((reg >> 14) == 3 && ((reg >> 7) & 15) == 15) {
         if (m->log) fprintf(stderr, "hengevm: write to implementation-defined S3_%u_C15_C%u_%u ignored\n", (reg >> 11) & 7,

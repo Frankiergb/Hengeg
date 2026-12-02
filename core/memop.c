@@ -625,7 +625,7 @@ static void pred_stat(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t pc, i
     static __thread uint64_t last_reg[2][32], last_site[1 << 16], last_any;
     static __thread uint64_t n, reg_hit, site_hit, either, any_hit, sp_n, sp_hit, k_n, k_reg, k_site;
     int kernel = va >> 63;
-    uint64_t key = va >> 14;
+    uint64_t key = va >> HV_TLB_PAGE_BITS;
     if (!kernel) key ^= (cpu->ttbr0_el1 & ~1ull) << 20; /* user pages of different address spaces differ */
     int r = op->mode == HV_ADDR_LITERAL ? 31 : op->rn; /* 31 here is SP (or the literal's PC) */
     uint32_t s = (uint32_t)((pc >> 2) * 2654435761u) >> 16;
