@@ -1,0 +1,57 @@
+name: Build Henge Win11 IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          brew install xcodegen meson ninja pkg-config glib pixman libslirp
+          if ! command -v rustc &> /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          fi
+
+      - name: Generate Xcode Project
+        run: |
+          if [ -f "project.yml" ]; then
+            xcodegen generate
+          fi
+
+      - name: Build Unsigned IPA
+        run: |
+          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/,0' | tail -n +2 | head -n 1 | xargs)
+          echo "Building Project: $PROJ | Scheme: $SCHEME"
+          
+          xcodebuild clean archive \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/Henge.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            HENGE_ENTITLEMENTS=0
+
+          mkdir -p Payload
+          cp -r build/Henge.xcarchive/Products/Applications/*.app Payload/
+          zip -r Henge-Win11.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Henge-Win11-IPA
+          path: Henge-Win11.ipa
