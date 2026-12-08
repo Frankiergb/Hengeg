@@ -63,7 +63,8 @@ void hv_pci_set_intx(HvPciDev *d, int level) {
     /* Apple's pcie,vmapple1 has no interrupt-map: the kernel takes slot s's INTx
        as interrupt-base + s (QEMU's gpex would swizzle to s % 4; the two agree
        only for slots 0-3). */
-    int line = d->slot;
+    /* The Windows board (swizzle set) routes like gpex instead, matching its ACPI _PRT and DT interrupt-map. */
+    int line = p->swizzle ? (d->slot & 3) : d->slot;
     p->line_count[line] += eff ? 1 : -1;
     update_line(p, line);
 }
@@ -72,9 +73,17 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     HvPcie *p = opaque;
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
-    if (!d) return size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
-    uint64_t v = 0;
-    memcpy(&v, d->config + reg, size > 4096 - reg ? 4096 - reg : size);
+    uint64_t v = size == 8 ? ~0ull : (1ull << (size * 8)) - 1;
+    if (d) {
+        v = 0;
+        memcpy(&v, d->config + reg, size > 4096 - reg ? 4096 - reg : size);
+    }
+    static int read_log = 64; /* temporary, unconditional: the first config reads, empty slots too -- shows whether the firmware scans the bus at all */
+    if (read_log > 0) {
+        read_log--;
+        fprintf(stderr, "pci %u:%u.%u: read %03x (%u) = %llx\n", bus, slot, fn, reg, size, (unsigned long long)v);
+    }
+    if (!d) return v;
     if (getenv("HV_PCI_LOG") && slot == (uint32_t)atoi(getenv("HV_PCI_LOG"))) /* debugging: one slot's config space */
         fprintf(stderr, "pci %u: read %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
     return v;
@@ -86,6 +95,11 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPciDev *d = bus == 0 && fn == 0 ? p->dev[slot] : NULL;
     if (!d) return;
     uint16_t old_cmd = get16(d->config + PCI_COMMAND);
+    static int enum_log = 100; /* temporary, unconditional: first 100 writes to any BAR or the command reg, any slot */
+    if (enum_log > 0 && (reg == PCI_COMMAND || (reg >= 0x10 && reg < 0x28))) {
+        enum_log--;
+        fprintf(stderr, "pci %u: write %03x (%u) = %llx\n", slot, reg, size, (unsigned long long)v);
+    }
     for (unsigned i = 0; i < size && reg + i < 256; i++) {
         uint8_t w = d->wmask[reg + i], b = (uint8_t)(v >> (i * 8));
         d->config[reg + i] = (uint8_t)((d->config[reg + i] & ~w) | (b & w));
@@ -119,6 +133,8 @@ static uint64_t window_read(void *opaque, uint64_t off, unsigned size) {
     int bar;
     uint64_t boff;
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
+    static int miss_log = 20; /* temporary, unconditional: a BAR MMIO read that hit no device at all */
+    if (!d && miss_log > 0) { miss_log--; fprintf(stderr, "pci window: read at +%#llx hit no BAR\n", (unsigned long long)off); }
     if (!d || !d->bar_read) return ~0ull;
     return d->bar_read(d, bar, boff, size);
 }
@@ -128,6 +144,8 @@ static void window_write(void *opaque, uint64_t off, uint64_t v, unsigned size) 
     int bar;
     uint64_t boff;
     HvPciDev *d = bar_lookup(p, p->mmio_base + off, &bar, &boff);
+    static int miss_log = 20;
+    if (!d && miss_log > 0) { miss_log--; fprintf(stderr, "pci window: write at +%#llx hit no BAR\n", (unsigned long long)off); }
     if (d && d->bar_write) d->bar_write(d, bar, boff, v, size);
 }
 

@@ -108,11 +108,20 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
         }
         uint64_t size = 1ull << shift;
         out->block_size = size;
+        out->contig = (desc >> 52) & 1;
         out->pa = (desc & OA_MASK & ~(size - 1)) | (va & (size - 1));
         out->attr = (cpu->mair_el1 >> (((desc >> 2) & 7) * 8)) & 0xff;
         if (!(desc & (1u << 10))) {
-            out->fsc = HV_FSC_ACCESS(level);
-            return;
+            /* FEAT_HAFDBS (Access flag only): with TCR_EL1.HA the walk sets AF itself, atomically, as hardware does.
+               Windows on Arm relies on this. Without HA, or if the descriptor changed under us, it's an Access fault. */
+            HvRam *r = cpu->m->hafdbs && ((tcr >> 39) & 1) ? ram_of(cpu->m, base + idx * 8) : NULL;
+            uint64_t *p = r ? (uint64_t *)(void *)(r->host + (base + idx * 8 - r->pa)) : NULL;
+            uint64_t want = desc | (1u << 10);
+            if (!p || !__atomic_compare_exchange_n(p, &desc, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                out->fsc = HV_FSC_ACCESS(level);
+                return;
+            }
+            desc = want;
         }
         int ap = (desc >> 6) & 3;
         int uxn = ((desc >> 54) & 1) | uxn_table;
@@ -155,6 +164,7 @@ void hv_tlb_flush(HvCpu *cpu) {
     cpu->nuser_fills = 0;
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
+    if (cpu->pc_state) memset(cpu->pc_state->blk2m, 0, sizeof cpu->pc_state->blk2m), cpu->pc_state->blk1g = 0;
 }
 
 /* Clear the tables of one half (user tables are the even flags values, kernel ones odd). */
@@ -654,6 +664,23 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
     if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
+    if (cpu->pc_state && (w->block_size > (1ull << HV_TLB_PAGE_BITS) || w->contig)) {
+        if (w->block_size >= (1ull << 30)) __atomic_or_fetch(&cpu->pc_state->blk1g, 1ull << ((va >> 30) & 63), __ATOMIC_RELAXED);
+        else __atomic_or_fetch(&cpu->pc_state->blk2m[(va >> 27) & 63], 1ull << ((va >> 21) & 63), __ATOMIC_RELAXED);
+    }
+}
+
+/* A TLBI by VA removes the whole TLB entry holding the VA; for a block (or Contiguous run) mapped here as
+   separate pages, that is every page of it. Windows changes or splits a 2 MB mapping with one TLBI of its
+   address. Returns the region to drop (1 GB, 2 MB, or 0: just the page); the marks may say yes falsely. */
+uint64_t hv_tlb_block_span(HvCpu *cpu, uint64_t va) {
+    HvPerCpu *p = cpu->pc_state;
+    static int off = -1;
+    if (off < 0) off = getenv("HV_NO_TLBI_BLOCK") != NULL;
+    if (!p || off || HV_TLB_PAGE_BITS >= 21) return 0;
+    if (__atomic_load_n(&p->blk1g, __ATOMIC_RELAXED) >> ((va >> 30) & 63) & 1) return 1ull << 30;
+    if (__atomic_load_n(&p->blk2m[(va >> 27) & 63], __ATOMIC_RELAXED) >> ((va >> 21) & 63) & 1) return 1ull << 21;
+    return 0;
 }
 
 /* Walks that may fill the TLB are bracketed by the CPU's walk_seq (odd while
@@ -663,7 +690,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
    HV_WALK_ANY: a process switch, which saves and restores many entries and the stashes. */
 #define HV_WALK_ANY (~0ull)
 #define WALK_LOG 8
-#define WALK_PAGE_BITS 0x00ffffffffffc000ull /* by the low 56 bits, as drops compare tagged addresses */
+#define WALK_PAGE_BITS HV_PAGE_BITS56 /* by the low 56 bits, as drops compare tagged addresses */
 
 static void walk_begin(HvCpu *cpu, uint64_t va) {
     HvPerCpu *p = cpu->pc_state;
@@ -742,7 +769,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
         HvTlbEntry *e = hv_tlb_ent(target, idx, t);
         uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
-        if (x != HV_TLB_INVALID && ((hv_exec_key(x, e->addend) ^ va) & 0x00ffffffffffc000ull) == 0) fetched = 1;
+        if (x != HV_TLB_INVALID && ((hv_exec_key(x, e->addend) ^ va) & HV_PAGE_BITS56) == 0) fetched = 1;
         __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
@@ -783,7 +810,7 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
             uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
             /* the slot whatever its tag, as for one page; fetched if it holds code from the range */
             if (x != HV_TLB_INVALID) {
-                uint64_t off = ((hv_exec_key(x, e->addend) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull;
+                uint64_t off = ((hv_exec_key(x, e->addend) & HV_PAGE_BITS56) - (va & HV_PAGE_BITS56)) & 0x00ffffffffffffffull;
                 if (off < (npages << HV_TLB_PAGE_BITS)) fetched = 1;
             }
             __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
@@ -862,6 +889,9 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     /* In the page, but where the fast check cannot pass (it allows HV_TLB_ADJ bytes of every access, so a small one in a
        page's last HV_TLB_ADJ bytes misses): a refill would come straight back here. */
     if (bytes <= HV_TLB_ADJ + 1 && off + HV_TLB_ADJ > PAGE_MASK) return 1;
+    /* Misaligned: an access that needs alignment (LDAR/STLR) fails the fast check however the TLB is filled, so a
+       refill would send it straight back here forever. The helper does it (or raises the alignment fault). */
+    if (!(bytes & (bytes - 1)) && (va & (bytes - 1))) return 1;
     HvWalk w;
     walk_begin(cpu, va);
     hv_mmu_walk(cpu, va, write ? HV_ACC_WRITE : HV_ACC_READ, el, &w);

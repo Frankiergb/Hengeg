@@ -30,7 +30,11 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
     return page_va ^ ((uint64_t)addend >> 20 | (uint64_t)addend << 44);
 }
 
-#define HV_TLB_PAGE_BITS 14
+#ifndef HV_TLB_PAGE_BITS
+#define HV_TLB_PAGE_BITS 14 /* winarm builds with 12: Windows and EDK2 map 4 KB pages, which a 16 KB TLB entry cannot hold */
+#endif
+/* A TLB page by the low 56 bits (tagged addresses), whatever HV_TLB_PAGE_BITS is. */
+#define HV_PAGE_BITS56 (0x00ffffffffffffffull & ~((1ull << HV_TLB_PAGE_BITS) - 1))
 #define HV_TLB_ADJ 15
 #define HV_TLB_INVALID 0x8080808080808080ull /* what memset(0x80) leaves */
 #define HV_TLB_BITS 14 /* 16384 entries per EL: 256 MB of 16 KB pages (xnu's working set overflowed 64 MB) */
@@ -171,6 +175,9 @@ typedef struct HvCpu {
     _Atomic int halted;      /* HvHaltReason; published across CPU and UI threads */
     int off;                 /* PSCI: powered off (a secondary not started yet, or CPU_OFF) until CPU_ON */
     int parked_off;          /* off, and its thread is waiting (so CPU_ON may reset it) */
+    /* PMUv3 cycle counter only (HvMachine.pmu_regs): PMCCNTR runs at 2.4 GHz of the 24 MHz counter while enabled. */
+    uint64_t pmcr, pmcntenset, pmccntr_frozen, pmccntr_off, pmccfiltr, pmuserenr, pmselr, pmintenset;
+    int pmccntr_running;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)

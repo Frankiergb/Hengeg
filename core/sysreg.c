@@ -19,7 +19,7 @@
 #define ID_AA64ISAR0 0x0011100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM */
 #define ID_AA64ISAR1 0x0000001110211011ull /* DPB, PAuth (no-op), JSCVT, FCMA, LRCPC2, PACGA, FRINTTS, SB */
 #define ID_AA64MMFR0 0x0000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules */
-#define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
+#define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN (+ HAFDBS=1 on machines with hafdbs) */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
 #define MIDR         0x611f0220ull         /* Apple; a configuration constant for now */
 #define CTR_EL0      0x9444c004ull         /* 64-byte lines, PIPT I-cache, IDC */
@@ -46,6 +46,21 @@ static uint64_t timer_ctl(uint64_t ctl, uint64_t cval, uint64_t now) {
     return ctl;
 }
 
+/* The PMU registers EL0 can reach (op1 3: CRn 9 CRm 12-14, and the event counters in CRn 14): a disallowed
+   access traps to EL1 as a system register access (EC 0x18), not as an undefined instruction. */
+static int is_pmu_el0(uint32_t reg) {
+    uint32_t op0 = reg >> 14, op1 = (reg >> 11) & 7, crn = (reg >> 7) & 15, crm = (reg >> 3) & 15;
+    return op0 == 3 && op1 == 3 && ((crn == 9 && crm >= 12 && crm <= 14) || (crn == 14 && crm >= 8));
+}
+
+/* MRS/MSR from EL0 that the PMU's EL0 enables refuse: to EL1 as a trapped system register access. */
+static int sysreg_trap(HvCpu *cpu, uint32_t reg, int rt, int read, uint64_t pc) {
+    uint32_t op0 = reg >> 14, op1 = (reg >> 11) & 7, crn = (reg >> 7) & 15, crm = (reg >> 3) & 15, op2 = reg & 7;
+    uint32_t iss = op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | (uint32_t)rt << 5 | crm << 1 | (uint32_t)read;
+    hv_raise_sync(cpu, HV_EC_SYSREG, iss, 0, pc);
+    return 1;
+}
+
 /* EL0 is allowed only a few registers, some gated by SCTLR_EL1 / CNTKCTL_EL1. */
 static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
     uint64_t k = cpu->cntkctl_el1;
@@ -63,11 +78,73 @@ static int el0_allowed(HvCpu *cpu, uint32_t reg, int write) {
     case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): return !write && ((k >> 1) & 1); /* CNTVCT */
     case R(3, 3, 14, 3, 0): case R(3, 3, 14, 3, 1): case R(3, 3, 14, 3, 2): return (k >> 8) & 1; /* CNTV_* */
     case R(3, 3, 14, 2, 0): case R(3, 3, 14, 2, 1): case R(3, 3, 14, 2, 2): return (k >> 9) & 1; /* CNTP_* */
+    default: break;
+    }
+    if (cpu->m->pmu_regs && is_pmu_el0(reg)) { /* PMUSERENR_EL0: EN 0, SW 1, CR 2, ER 3 */
+        uint64_t u = cpu->pmuserenr;
+        if (reg == R(3, 3, 9, 14, 0)) return !write;                  /* PMUSERENR itself: read-only at EL0 */
+        if (u & 1) return 1;
+        if (reg == R(3, 3, 9, 13, 0)) return !write && ((u >> 2) & 1); /* PMCCNTR: CR */
+        if (reg == R(3, 3, 9, 12, 4)) return write && ((u >> 1) & 1);  /* PMSWINC: SW */
+        return 0;
+    }
+    return 0;
+}
+
+/* Returns 0 and sets *v, or -1 if the register does not exist. */
+#define PM_SCALE 100 /* cycle counter ticks per 24 MHz counter tick: a 2.4 GHz CPU */
+static uint64_t pm_cycles(HvCpu *cpu) {
+    return cpu->pmccntr_running ? counter() * PM_SCALE - cpu->pmccntr_off : cpu->pmccntr_frozen;
+}
+static void pm_update_running(HvCpu *cpu) {
+    int run = (cpu->pmcr & 1) && ((cpu->pmcntenset >> 31) & 1);
+    if (run == cpu->pmccntr_running) return;
+    if (run) cpu->pmccntr_off = counter() * PM_SCALE - cpu->pmccntr_frozen;
+    else cpu->pmccntr_frozen = counter() * PM_SCALE - cpu->pmccntr_off;
+    cpu->pmccntr_running = run;
+}
+static void pm_set_cycles(HvCpu *cpu, uint64_t v) {
+    cpu->pmccntr_frozen = v;
+    cpu->pmccntr_off = counter() * PM_SCALE - v;
+}
+/* The PMUv3 registers a boot loader uses to time itself: PMCR, PMCNTENSET/CLR, PMCCNTR, PMCCFILTR and the enables. No event
+   counters (PMCR.N = 0). Returns 1 if reg is one of them. */
+static int pmu_read(HvCpu *cpu, uint32_t reg, uint64_t *v) {
+    switch (reg) {
+    case R(3, 3, 9, 12, 0): *v = 0x41000000ull | (cpu->pmcr & 0x79); return 1;
+    case R(3, 3, 9, 12, 1): case R(3, 3, 9, 12, 2): *v = cpu->pmcntenset; return 1;
+    case R(3, 3, 9, 12, 5): *v = cpu->pmselr; return 1;
+    case R(3, 3, 9, 13, 0): *v = pm_cycles(cpu); return 1;
+    case R(3, 3, 9, 14, 0): *v = cpu->pmuserenr; return 1;
+    case R(3, 0, 9, 14, 1): case R(3, 0, 9, 14, 2): *v = cpu->pmintenset; return 1;
+    case R(3, 3, 14, 15, 7): *v = cpu->pmccfiltr; return 1;
+    default: return 0;
+    }
+}
+static int pmu_write(HvCpu *cpu, uint32_t reg, uint64_t v) {
+    switch (reg) {
+    case R(3, 3, 9, 12, 0):
+        cpu->pmcr = v & 0x79;
+        if (v & 4) pm_set_cycles(cpu, 0); /* C: reset the cycle counter */
+        pm_update_running(cpu);
+        return 1;
+    case R(3, 3, 9, 12, 1): cpu->pmcntenset |= v & 0x80000000ull; pm_update_running(cpu); return 1;
+    case R(3, 3, 9, 12, 2): cpu->pmcntenset &= ~(v & 0x80000000ull); pm_update_running(cpu); return 1;
+    case R(3, 3, 9, 12, 5): cpu->pmselr = v & 0x1f; return 1;
+    case R(3, 3, 9, 13, 0): pm_set_cycles(cpu, v); return 1;
+    case R(3, 3, 9, 14, 0): cpu->pmuserenr = v & 0xf; return 1;
+    case R(3, 0, 9, 14, 1): cpu->pmintenset |= v & 0x80000000ull; return 1;
+    case R(3, 0, 9, 14, 2): cpu->pmintenset &= ~(v & 0x80000000ull); return 1;
+    case R(3, 3, 14, 15, 7): cpu->pmccfiltr = v & 0xfc000000ull; return 1;
     default: return 0;
     }
 }
 
-/* Returns 0 and sets *v, or -1 if the register does not exist. */
+/* PMEVCNTR<n>_EL0 (CRn 14, CRm 8..11), PMEVTYPER<n>_EL0 (CRm 12..14) and PMCCFILTR_EL0 (CRm 15, op2 7). */
+static int is_pmu_ext(uint32_t reg) {
+    return (reg >> 14) == 3 && ((reg >> 11) & 7) == 3 && ((reg >> 7) & 15) == 14 && ((reg >> 3) & 15) >= 8;
+}
+
 static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     uint64_t now = counter();
     HvMachine *m = cpu->m;
@@ -117,11 +194,12 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 5): *v = cpu->mpidr; return 0;
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
     case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
-    case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
+    case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0 | (cpu->m->pmu_regs ? 0x100 : 0); return 0; /* PMUVer 1 with pmu_regs */
     case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
     case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
-    case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
+    case R(3, 0, 0, 7, 2): *v = cpu->m->lse2 ? 1ull << 32 : 0; return 0; /* MMFR2.AT: FEAT_LSE2 */
+    case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1 | (cpu->m->hafdbs ? 1 : 0); return 0;
     case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
     case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;
@@ -151,7 +229,12 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         *v = 0;
         return 0;
     }
+    if (m->pmu_regs && pmu_read(cpu, reg, v)) return 0;
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) {
+        *v = 0;
+        return 0;
+    }
+    if (m->pmu_regs && is_pmu_ext(reg)) {
         *v = 0;
         return 0;
     }
@@ -265,7 +348,9 @@ other:
         return 0;
     }
     /* Debug and PMU registers: ignored. */
+    if (m->pmu_regs && pmu_write(cpu, reg, v)) return 0;
     if ((reg >> 14) == 2 || (((reg >> 7) & 15) == 9 && (reg >> 14) == 3)) return 0;
+    if (m->pmu_regs && is_pmu_ext(reg)) return 0;
     /* Apple implementation-defined registers (op0 3, CRn 15): ignored, see read_reg. */
     if ((reg >> 14) == 3 && ((reg >> 7) & 15) == 15) {
         if (m->log) fprintf(stderr, "hengevm: write to implementation-defined S3_%u_C15_C%u_%u ignored\n", (reg >> 11) & 7,
@@ -284,7 +369,8 @@ static int is_pauth_key(uint32_t reg) {
 int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint32_t reg = (insn >> 5) & 0xffff;
     int rt = insn & 0x1f;
-    if (cpu->el == 0 && !el0_allowed(cpu, reg, 0)) return undefined(cpu, pc);
+    if (cpu->el == 0 && !el0_allowed(cpu, reg, 0))
+        return cpu->m->pmu_regs && is_pmu_el0(reg) ? sysreg_trap(cpu, reg, rt, 1, pc) : undefined(cpu, pc);
     uint64_t v;
     if (is_pauth_key(reg)) v = 0;
     else if (read_reg(cpu, reg, &v) != 0) return undefined(cpu, pc);
@@ -333,7 +419,8 @@ int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         fprintf(stderr, "msr S%u_%u_C%u_C%u_%u = %llx pc %llx el%u\n", reg >> 14, (reg >> 11) & 7, (reg >> 7) & 15,
                 (reg >> 3) & 15, reg & 7, (unsigned long long)(rt == 31 ? 0 : cpu->x[rt]), (unsigned long long)pc,
                 cpu->el);
-    if (cpu->el == 0 && !el0_allowed(cpu, reg, 1)) return undefined(cpu, pc);
+    if (cpu->el == 0 && !el0_allowed(cpu, reg, 1))
+        return cpu->m->pmu_regs && is_pmu_el0(reg) ? sysreg_trap(cpu, reg, rt, 0, pc) : undefined(cpu, pc);
     if (write_reg(cpu, reg, rt == 31 ? 0 : cpu->x[rt]) != 0) return undefined(cpu, pc);
     irq_check(cpu);
     return 0;
@@ -372,6 +459,16 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
             uint64_t first = va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
             for (uint64_t p = first; p < va + len; p += 1ull << HV_TLB_PAGE_BITS)
                 hv_tlb_flush_va_asid(cpu, p, all_asids ? -1 : (int)(xt >> 48));
+            uint64_t s1 = hv_tlb_block_span(cpu, va), s2 = hv_tlb_block_span(cpu, va + len - 1), span = s1 > s2 ? s1 : s2;
+            if (span) { /* a block at either end: all of the blocks the range touches */
+                uint64_t b0 = va & ~(span - 1), b1 = (va + len + span - 1) & ~(span - 1);
+                if ((va >> 55) & 1) hv_tlb_flush_kernel_range(cpu, b0, b1 - b0);
+                else {
+                    hv_tlb_flush_user_range(cpu, b0, b1 - b0);
+                    hv_tlb_stash_drop(cpu, all_asids ? -1 : (int)(xt >> 48));
+                    hv_ijc_drop_range(cpu, b0, b1 - b0, all_asids ? -1 : (int)(xt >> 48));
+                }
+            }
         }
         return;
     }
@@ -379,6 +476,16 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         uint64_t va = (uint64_t)((int64_t)((xt & 0xfffffffffffull) << 20) >> 8);
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
+        uint64_t span = hv_tlb_block_span(cpu, va);
+        if (span) { /* the entry was (part of) a block: all of it goes */
+            uint64_t b0 = va & ~(span - 1);
+            if ((va >> 55) & 1) hv_tlb_flush_kernel_range(cpu, b0, span);
+            else {
+                hv_tlb_flush_user_range(cpu, b0, span);
+                hv_tlb_stash_drop(cpu, all_asids ? -1 : (int)(xt >> 48));
+                hv_ijc_drop_range(cpu, b0, span, all_asids ? -1 : (int)(xt >> 48));
+            }
+        }
     } else if (by_asid) {
         hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, (int)(xt >> 48));
@@ -517,6 +624,8 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                    A drop that raced a page walk or cache fill of c's (they are
                    short) is tried again a few times first. */
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
+                if (done && (hv_tlb_block_span(c, va) || (npages > 1 && hv_tlb_block_span(c, va + (npages << HV_TLB_PAGE_BITS) - 1))))
+                    done = 0, why = 2; /* c holds pages of a block there: it drops the whole block itself */
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
                     for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)

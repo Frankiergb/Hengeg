@@ -155,6 +155,7 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op) {
         uint32_t opc = (insn >> 22) & 3;
         op->kind = HV_MEM_ORDERED;
         op->mode = HV_ADDR_OFFSET;
+        op->align = 1; /* as LDAR: a misaligned one is the helper's (SCTLR_EL1.nAA, FEAT_LSE2); the host would fault across 16 bytes */
         op->imm = sext((insn >> 12) & 0x1ff, 9);
         op->size = size;
         op->rm = 31;
@@ -461,12 +462,35 @@ static uint64_t atomic_result(int aop, int size, uint64_t old, uint64_t s) {
 static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t pc) {
     int size = op->size;
     uint32_t bytes = 1u << size;
-    if (va & (bytes - 1)) return alignment_fault(cpu, va, 1, pc);
+    /* FEAT_LSE2: a misaligned CAS or atomic that stays inside one 16-byte block is single-copy atomic and takes no
+       alignment fault (Windows does CASAL on such addresses). Done as a 128-bit CAS of the aligned block. */
+    int lse2_mis = (va & (bytes - 1)) && cpu->m->lse2 && (va & 15) + bytes <= 16;
+    if ((va & (bytes - 1)) && !lse2_mis) return alignment_fault(cpu, va, 1, pc);
     void *host;
     uint64_t pa;
     if (rmw_target(cpu, va, bytes, el, pc, &host, &pa)) return 1;
     uint64_t mask = size == 3 ? ~0ull : (1ull << (8 << size)) - 1;
     uint64_t old, s = gpr(cpu, op->rs);
+    if (lse2_mis) {
+        if (!host) goto external; /* device memory: not supported */
+        __uint128_t *blk = (__uint128_t *)((uintptr_t)host & ~(uintptr_t)15);
+        unsigned sh = (unsigned)(va & 15) * 8;
+        __uint128_t m128 = (__uint128_t)mask << sh, cur = __atomic_load_n(blk, __ATOMIC_RELAXED);
+        for (;;) {
+            old = (uint64_t)(cur >> sh) & mask;
+            uint64_t n;
+            if (op->kind == HV_MEM_CAS) {
+                if (old != (s & mask)) break;
+                n = gpr(cpu, op->rt);
+            } else {
+                n = atomic_result(op->atomic_op, size, old, s);
+            }
+            __uint128_t nw = (cur & ~m128) | ((__uint128_t)(n & mask) << sh);
+            if (__atomic_compare_exchange_n(blk, &cur, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+        }
+        set_gpr(cpu, op->kind == HV_MEM_CAS ? op->rs : op->rt, old);
+        return 0;
+    }
     if (op->kind == HV_MEM_CAS) {
         uint64_t desired = gpr(cpu, op->rt) & mask;
         if (host) {
@@ -625,7 +649,7 @@ static void pred_stat(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t pc, i
     static __thread uint64_t last_reg[2][32], last_site[1 << 16], last_any;
     static __thread uint64_t n, reg_hit, site_hit, either, any_hit, sp_n, sp_hit, k_n, k_reg, k_site;
     int kernel = va >> 63;
-    uint64_t key = va >> 14;
+    uint64_t key = va >> HV_TLB_PAGE_BITS;
     if (!kernel) key ^= (cpu->ttbr0_el1 & ~1ull) << 20; /* user pages of different address spaces differ */
     int r = op->mode == HV_ADDR_LITERAL ? 31 : op->rn; /* 31 here is SP (or the literal's PC) */
     uint32_t s = (uint32_t)((pc >> 2) * 2654435761u) >> 16;
@@ -693,7 +717,11 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         rc = do_vector(cpu, &op, va, el, pc);
         break;
     default: {
-        if (op.align && (va & (op.bytes - 1))) return alignment_fault(cpu, va, op.store, pc);
+        /* FEAT_LSE2: an unaligned load-acquire or store-release doesn't fault if SCTLR_EL1.nAA is set, or if it stays
+           within one 16-byte block. (Windows relies on the first: its lock-free list pop can read a stale, garbage
+           pointer that must take a translation fault, which the kernel recognizes and retries, not an alignment one.) */
+        int lse2_ok = cpu->m->lse2 && op.kind == HV_MEM_ORDERED && (((cpu->sctlr_el1 >> 6) & 1) || (va & 15) + op.bytes <= 16);
+        if (op.align && (va & (op.bytes - 1)) && !lse2_ok) return alignment_fault(cpu, va, op.store, pc);
         int pair = op.kind == HV_MEM_PAIR;
         uint32_t esize = 1u << op.size;
         uint8_t buf[32] = {0};

@@ -18,6 +18,7 @@ typedef struct HvWalk {
     uint64_t block_size; /* size of the mapping that was found */
     uint8_t r, w, x;     /* permissions at the EL that was asked about */
     uint8_t attr;        /* MAIR attribute byte */
+    uint8_t contig;      /* the descriptor's Contiguous bit */
 } HvWalk;
 
 /* Fault status codes (ESR ISS DFSC/IFSC). */
@@ -38,6 +39,7 @@ void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
 /* A big range of kernel VAs: its kernel entries and cached branch targets, not every process's entries. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len);
+uint64_t hv_tlb_block_span(HvCpu *cpu, uint64_t va);
 void hv_tlb_switch_user(HvCpu *cpu, uint64_t old_ttbr0, uint64_t new_ttbr0); /* a process switch */
 void hv_tlb_stash_drop(HvCpu *cpu, int asid); /* asid -1: all */
 /* Empty the indirect-branch cache for all user (0) or for kernel (1) VAs. */
@@ -49,7 +51,7 @@ static inline uint32_t hv_ijc_index(uint64_t tag) {
     return (uint32_t)(((tag ^ tag >> 16 ^ tag >> 46) >> 2) & ((1u << (HV_IJC_BITS - 1)) - 1)) << 1;
 }
 static inline uint32_t hv_ijc_key(uint64_t va, uint64_t salt) {
-    return (uint32_t)(((va >> 14) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);
+    return (uint32_t)(((va >> HV_TLB_PAGE_BITS) * 0x9e3779b97f4a7c15ull ^ (salt >> 48) * 0xc2b2ae3d27d4eb4full) >> 44);
 }
 /* Forget one address space's cached user targets. */
 void hv_ijc_drop_asid(HvCpu *cpu, uint16_t asid);

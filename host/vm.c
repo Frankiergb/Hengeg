@@ -1,3 +1,4 @@
+
 #include "vm.h"
 #include "pvg_lite.h"
 
@@ -29,6 +30,8 @@ static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
 static int ncpus = 1;
 static HvVmapple board = {.ram_fd = -1};
+static HvWinvirt winboard; /* the Windows board: used instead of `board` when the config names firmware */
+static int windows_mode;
 static _Atomic int input_stopping = 1;
 static void stop_pointer(void);
 /* UI display changes may arrive before or during the background machine creation. */
@@ -67,7 +70,37 @@ int hv_vm_ncpus(void) { return ncpus; }
 /* arm64 boot_args: {u16 Revision, u16 Version, u64 virtBase, physBase, memSize,
    topOfKernelData, Video {baseAddr, display, rowBytes, width, height, depth}, ...}.
    Found by scanning page starts for one whose physBase is the RAM base. */
+static void *win_heartbeat(void *arg) {
+    (void)arg;
+    for (int t = 1; t <= 120 && windows_mode; t++) { /* bring-up: where is the guest, and is it drawing anything */
+        sleep(4);
+        for (int i = 0; i < ncpus; i++)
+            fprintf(stderr, "[hb %ds] cpu%d pc %llx el%u halted %d off %d | exc %llu irq %llu wfi %llu blocks %llu\n", t * 4, i,
+                    (unsigned long long)cpus[i].pc, cpus[i].el, (int)atomic_load(&cpus[i].halted), (int)cpus[i].off,
+                    (unsigned long long)m.stats.exceptions, (unsigned long long)m.stats.interrupts, (unsigned long long)m.stats.wfi,
+                    (unsigned long long)m.stats.why[0]);
+        const uint8_t *px; uint32_t w, h, stride;
+        if (hv_ramfb_frame(winboard.ramfb, &px, &w, &h, &stride) == 0) {
+            uint64_t sum = 0, nonzero = 0;
+            size_t n = (size_t)stride * h;
+            for (size_t i = 0; i < n; i++) { sum += px[i]; if (px[i]) nonzero++; }
+            fprintf(stderr, "[hb %ds] ramfb %ux%u sum %llu nonzero-bytes %llu/%zu\n", t * 4, w, h,
+                    (unsigned long long)sum, (unsigned long long)nonzero, n);
+        } else {
+            fprintf(stderr, "[hb %ds] ramfb: no frame yet\n", t * 4);
+        }
+    }
+    return NULL;
+}
+
 int hv_vm_boot_display(HvBootDisplay *d) {
+    if (windows_mode) { /* the Windows board's ramfb */
+        const uint8_t *px;
+        uint32_t w, h, stride;
+        if (hv_ramfb_frame(winboard.ramfb, &px, &w, &h, &stride) != 0) return -1;
+        d->pixels = (uint8_t *)px, d->width = w, d->height = h, d->stride = stride;
+        return 0;
+    }
     /* What the guest's GPU has drawn, once it has drawn anything. */
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg) return -1;
@@ -258,7 +291,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         pthread_join(primary_thread, NULL);
         primary_started = 0;
     }
-    if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
+    int windows = c->firmware != NULL;
+    if (!windows && (!c->rom || !c->disk || !c->aux)) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
     machine_created = 1;
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
     ill.sa_sigaction = on_ill;
@@ -269,8 +303,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         signals_installed = 1;
     }
     signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
-    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
+    if (!windows && hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
+    if (!windows && hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
@@ -282,6 +316,22 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
                        .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+    if (windows) {
+        uint64_t ram = (c->ram_mb ? c->ram_mb : 4096) << 20;
+        if (hv_winvirt_create(&winboard, &m, cpus, ncpus, ram, c->disk) != 0)
+            return fail(err, errlen, "Cannot build the Windows machine (not enough memory for the guest's RAM?).");
+        if (hv_winvirt_load_firmware(&winboard, c->firmware) != 0)
+            return fail(err, errlen, "Cannot read the UEFI firmware (missing, empty or over 64 MB).");
+        if (hv_winvirt_install_dtb(&winboard) != 0) return fail(err, errlen, "Cannot write the device tree.");
+        hv_winvirt_reset_cpu(&winboard);
+        windows_mode = 1;
+        { pthread_t hb; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+          pthread_create(&hb, &at, win_heartbeat, NULL); }
+        pause_state = 0;
+        atomic_store(&input_stopping, 0);
+        return 0;
+    }
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01}};
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
@@ -329,9 +379,14 @@ void hv_vm_destroy(void) {
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
-    hv_vmapple_destroy(&board);
-    hv_disk_close(&disk);
-    hv_disk_close(&aux);
+    if (windows_mode) {
+        hv_winvirt_destroy(&winboard);
+        windows_mode = 0;
+    } else {
+        hv_vmapple_destroy(&board);
+        hv_disk_close(&disk);
+        hv_disk_close(&aux);
+    }
     hv_machine_free(&m);
     memset(cpus, 0, sizeof cpus);
     ncpus = 0;

@@ -33,6 +33,7 @@ typedef struct HvPcie {
     HvPciDev *dev[HV_PCI_SLOTS];
     HvPciDev bridge;
     uint64_t mmio_base, mmio_size;
+    int swizzle;              /* 0: slot s's INTA -> line s (vmapple); 1: line s & 3 (QEMU gpex, the Windows board) */
 } HvPcie;
 
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,
