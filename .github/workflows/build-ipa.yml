@@ -23,15 +23,19 @@ jobs:
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
 
-      - name: Generate Xcode Project
+      - name: Fetch iOS Dependencies & Generate Project
         run: |
-          if [ -f "project.yml" ]; then
-            xcodegen generate
+          chmod +x ios/scripts/*.sh
+          if [ -f "ios/scripts/fetch_deps.sh" ]; then
+            ./ios/scripts/fetch_deps.sh
           fi
+          cd ios
+          xcodegen generate
 
       - name: Build Unsigned IPA
         run: |
-          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          cd ios
+          PROJ=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
           SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/,0' | tail -n +2 | head -n 1 | xargs)
           echo "Building Project: $PROJ | Scheme: $SCHEME"
           
@@ -40,12 +44,13 @@ jobs:
             -scheme "$SCHEME" \
             -configuration Release \
             -sdk iphoneos \
-            -archivePath build/Henge.xcarchive \
+            -archivePath ../build/Henge.xcarchive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             HENGE_ENTITLEMENTS=0
 
+          cd ..
           mkdir -p Payload
           cp -r build/Henge.xcarchive/Products/Applications/*.app Payload/
           zip -r Henge-Win11.ipa Payload
