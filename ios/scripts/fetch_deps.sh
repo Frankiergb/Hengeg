@@ -4,7 +4,7 @@
 #   libhusk_rppairing.a   on-device pairing (Husk's src/rppairing-ios, scripts/build_rppairing_ios.sh)
 #   libslirp, glib, intl, pcre2 (arm64 iOS static libraries, Husk's scripts/build_ios.sh)
 set -e
-HUSK=${HUSK:-$HOME/Documents/Coding/Husk}
+true # removed hardcoded StikJIT ditto
 DEPS="$(cd "$(dirname "$0")/.." && pwd)/deps"
 mkdir -p "$DEPS/lib"
 rm -rf "$DEPS/StikJIT.xcframework"

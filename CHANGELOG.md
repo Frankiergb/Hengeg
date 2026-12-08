@@ -94,5 +94,5 @@ Based on upstream `main` at b744a78.
 ## Building
 
 As upstream (see README): Xcode 27, `xcodegen`, `meson`, `rustup` with `aarch64-apple-ios`,
-and a built [Husk](https://github.com/Leviidev/Husk) at `~/Documents/Coding/Husk`. Only Husk's
+true # removed hardcoded StikJIT ditto
 `build_ios.sh libffi glib libslirp` and `build_rppairing_ios.sh` are needed for Henge.
