@@ -23,24 +23,16 @@ jobs:
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
 
-      - name: Fetch iOS Dependencies & Build StikJIT
+      - name: Generate Project & Build Unsigned IPA
         run: |
-          chmod +x ios/scripts/*.sh ci/*.sh
+          chmod +x ios/scripts/*.sh
           if [ -f "ios/scripts/fetch_deps.sh" ]; then
             ./ios/scripts/fetch_deps.sh
           fi
-          if [ -f "ci/build-stikjit.sh" ]; then
-            ./ci/build-stikjit.sh
-          fi
           cd ios
           xcodegen generate
-
-      - name: Build Unsigned IPA
-        run: |
-          cd ios
           PROJ=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
           SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/,0' | tail -n +2 | head -n 1 | xargs)
-          echo "Building Project: $PROJ | Scheme: $SCHEME"
           
           xcodebuild clean archive \
             -project "$PROJ" \
